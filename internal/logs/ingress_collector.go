@@ -299,6 +299,10 @@ type CaddyLogTailer struct {
 	filePath     string
 	lastOffset   int64
 	lastFileInfo os.FileInfo
+	lastInode    uint64
+	lastFileID   string
+	offsetStore  FileOffsetStore
+	offsetLoaded bool
 	partial      string
 	domainMap    map[string]string
 	logger       *slog.Logger
@@ -315,11 +319,71 @@ func NewCaddyLogTailer(filePath string, domainMap map[string]string, logger *slo
 	if logger == nil {
 		logger = slog.Default()
 	}
+	dm := make(map[string]string, len(domainMap))
+	for k, v := range domainMap {
+		dm[normalizeDomainHost(k)] = v
+	}
 	return &CaddyLogTailer{
 		filePath:  filePath,
-		domainMap: domainMap,
+		domainMap: dm,
 		logger:    logger.With("component", "caddy_log_tailer"),
 	}
+}
+
+func normalizeDomainHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.Index(h, ":"); idx != -1 {
+		h = h[:idx]
+	}
+	return h
+}
+
+// SetCursorStore attaches a durable FileOffsetStore to persist Caddy access log inode + byte offset across restarts.
+func (t *CaddyLogTailer) SetCursorStore(store FileOffsetStore) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.offsetStore = store
+	t.offsetLoaded = false
+}
+
+// UpdateDomainMapping thread-safely maps a domain host to its canonical application ResourceID.
+func (t *CaddyLogTailer) UpdateDomainMapping(host, resourceID string) {
+	cleanHost := normalizeDomainHost(host)
+	cleanRes := strings.TrimSpace(resourceID)
+	if cleanHost == "" || cleanRes == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.domainMap == nil {
+		t.domainMap = make(map[string]string)
+	}
+	t.domainMap[cleanHost] = cleanRes
+}
+
+// RemoveDomainMapping thread-safely removes a domain host mapping.
+func (t *CaddyLogTailer) RemoveDomainMapping(host string) {
+	cleanHost := normalizeDomainHost(host)
+	if cleanHost == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.domainMap != nil {
+		delete(t.domainMap, cleanHost)
+	}
+}
+
+// GetDomainMapping returns the canonical ResourceID currently mapped for host.
+func (t *CaddyLogTailer) GetDomainMapping(host string) (string, bool) {
+	cleanHost := normalizeDomainHost(host)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.domainMap == nil {
+		return "", false
+	}
+	res, ok := t.domainMap[cleanHost]
+	return res, ok
 }
 
 // DrainNewLogs reads all complete lines appended to the log file since last offset.
@@ -344,11 +408,44 @@ func (t *CaddyLogTailer) DrainNewLogs() ([]LogItem, error) {
 	}
 
 	curSize := stat.Size()
+	curInode, curFileID := extractFileIdentity(stat)
+
+	// Restore durable inode + byte offset on first drain after restart
+	if !t.offsetLoaded && t.offsetStore != nil {
+		t.offsetLoaded = true
+		if saved, ok := t.offsetStore.GetFileOffset(CaddyAccessLogCursorKey); ok && saved.Offset > 0 {
+			sameIdentity := true
+			if saved.FileID != "" && curFileID != "" && saved.FileID != curFileID {
+				sameIdentity = false
+			} else if saved.Inode != 0 && curInode != 0 && saved.Inode != curInode {
+				sameIdentity = false
+			}
+			if sameIdentity && curSize >= saved.Offset {
+				t.lastOffset = saved.Offset
+				t.lastInode = curInode
+				t.lastFileID = curFileID
+				t.logger.Info("caddy_access_log_resumed_from_checkpoint",
+					"offset", t.lastOffset,
+					"inode", curInode,
+					"size", curSize,
+				)
+			} else {
+				t.logger.Info("caddy_access_log_checkpoint_reset_rotated",
+					"saved_offset", saved.Offset,
+					"cur_size", curSize,
+					"saved_inode", saved.Inode,
+					"cur_inode", curInode,
+				)
+			}
+		}
+	}
 
 	// Detect log rotation via file identity (e.g. rename-and-recreate rotation where the new file
 	// is already larger than lastOffset, or inode/file-index has changed) or in-place truncation.
 	isRotated := false
 	if t.lastFileInfo != nil && !os.SameFile(t.lastFileInfo, stat) {
+		isRotated = true
+	} else if t.lastFileID != "" && curFileID != "" && t.lastFileID != curFileID {
 		isRotated = true
 	} else if curSize < t.lastOffset {
 		isRotated = true
@@ -361,6 +458,8 @@ func (t *CaddyLogTailer) DrainNewLogs() ([]LogItem, error) {
 	}
 
 	t.lastFileInfo = stat
+	t.lastInode = curInode
+	t.lastFileID = curFileID
 
 	// No new data written
 	if curSize == t.lastOffset {
@@ -397,6 +496,20 @@ func (t *CaddyLogTailer) DrainNewLogs() ([]LogItem, error) {
 		}
 		t.partial = chunk[lastNewline+1:]
 		chunk = chunk[:lastNewline+1]
+	}
+
+	// Persist durable checkpoint only up to the end of the last complete line
+	if t.offsetStore != nil {
+		committedOffset := t.lastOffset - int64(len(t.partial))
+		if committedOffset < 0 {
+			committedOffset = 0
+		}
+		_ = t.offsetStore.SetFileOffset(CaddyAccessLogCursorKey, FileOffsetCursor{
+			Offset: committedOffset,
+			Inode:  curInode,
+			FileID: curFileID,
+			Size:   curSize,
+		})
 	}
 
 	var items []LogItem

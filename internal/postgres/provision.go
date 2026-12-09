@@ -185,8 +185,11 @@ func (p *Provisioner) ProvisionWithProjectAndLimits(ctx context.Context, project
 		HealthTimeout:  2 * time.Second,
 		HealthRetries:  5,
 		Labels: map[string]string{
-			"primecloud.resource_id": resourceID,
-			"primecloud.managed":     "true",
+			"primecloud.resource_id":     resourceID,
+			"primecloud.resource_type":   "database",
+			"primecloud.database_engine": "postgres",
+			"primecloud.engine":          "postgres",
+			"primecloud.managed":         "true",
 		},
 		WorkloadType: runtime.WorkloadTypeManagedPostgres,
 	}
@@ -319,8 +322,11 @@ func (p *Provisioner) SetHostPort(ctx context.Context, projectID, environmentID,
 		HealthTimeout:  2 * time.Second,
 		HealthRetries:  5,
 		Labels: map[string]string{
-			"primecloud.resource_id": resourceID,
-			"primecloud.managed":     "true",
+			"primecloud.resource_id":     resourceID,
+			"primecloud.resource_type":   "database",
+			"primecloud.database_engine": "postgres",
+			"primecloud.engine":          "postgres",
+			"primecloud.managed":         "true",
 		},
 		WorkloadType: runtime.WorkloadTypeManagedPostgres,
 	}

@@ -170,8 +170,11 @@ func (p *Provisioner) ProvisionWithProject(ctx context.Context, projectID, envir
 		HealthTimeout:  2 * time.Second,
 		HealthRetries:  5,
 		Labels: map[string]string{
-			"primecloud.resource_id": resourceID,
-			"primecloud.managed":     "true",
+			"primecloud.resource_id":     resourceID,
+			"primecloud.resource_type":   "database",
+			"primecloud.database_engine": "valkey",
+			"primecloud.engine":          "valkey",
+			"primecloud.managed":         "true",
 		},
 		WorkloadType: runtime.WorkloadTypeManagedValkey,
 	}

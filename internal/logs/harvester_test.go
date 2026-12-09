@@ -2,6 +2,7 @@ package logs
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -223,16 +224,30 @@ func TestPermanentAuthenticationAndConflictFailures(t *testing.T) {
 	hConflict.mu.Unlock()
 }
 
+// decodeTestRequestBody reads an HTTP request body, transparently gunzipping when Content-Encoding: gzip is set.
+func decodeTestRequestBody(r *http.Request) ([]byte, error) {
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		gzr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gzr.Close()
+		return io.ReadAll(gzr)
+	}
+	return io.ReadAll(r.Body)
+}
+
 func TestHeadersAndPayloadContract(t *testing.T) {
-	var capturedAgentKey, capturedSender, capturedIdempKey string
+	var capturedAgentKey, capturedSender, capturedIdempKey, capturedEncoding string
 	var capturedPayload LogBatchPayload
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedAgentKey = r.Header.Get("X-Agent-Key")
 		capturedSender = r.Header.Get("X-Sender-Identity")
 		capturedIdempKey = r.Header.Get("Idempotency-Key")
+		capturedEncoding = r.Header.Get("Content-Encoding")
 
-		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyBytes, _ := decodeTestRequestBody(r)
 		_ = json.Unmarshal(bodyBytes, &capturedPayload)
 
 		w.WriteHeader(http.StatusAccepted)
@@ -254,6 +269,9 @@ func TestHeadersAndPayloadContract(t *testing.T) {
 		t.Fatalf("expected flush to succeed, got %v", err)
 	}
 
+	if capturedEncoding != "gzip" {
+		t.Errorf("expected Content-Encoding: gzip, got '%s'", capturedEncoding)
+	}
 	if capturedAgentKey != "cluster-agent-shared-key-123" {
 		t.Errorf("expected X-Agent-Key header, got '%s'", capturedAgentKey)
 	}
@@ -838,7 +856,8 @@ func TestHarvester_MixedBatchDeliveryAndEnqueueFilter(t *testing.T) {
 	var receivedLogs []LogItem
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload LogBatchPayload
-		_ = json.NewDecoder(r.Body).Decode(&payload)
+		bodyBytes, _ := decodeTestRequestBody(r)
+		_ = json.Unmarshal(bodyBytes, &payload)
 		receivedLogs = append(receivedLogs, payload.Logs...)
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"status":"persisted","accepted_count":2}`))

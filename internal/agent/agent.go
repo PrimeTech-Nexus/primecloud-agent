@@ -5,6 +5,7 @@ import (
 	"archive/tar"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -63,6 +64,7 @@ type Agent struct {
 	startTime        time.Time
 	metricsCollector *metrics.Collector
 	logHarvester     *logs.Harvester
+	eventsWatcher    *runtime.EventsWatcher
 	dispatcher       *operations.Dispatcher
 	valkeyConsumer   *transport.ValkeyConsumer
 	runtime          runtime.ContainerRuntime
@@ -139,8 +141,20 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 		}
 	}
 
+	// Initialize Log Harvester early so Deployer, route configuration, and EventsWatcher can integrate with it
+	a.logHarvester = logs.NewHarvesterWithAuth(
+		rt,
+		cfg.ControlPlaneHTTPURL,
+		cfg.AgentKey,
+		cfg.NodeID,
+		logs.DefaultBatchSize,
+		5*time.Second,
+		a.logger,
+	)
+
 	// Build Operation Dispatcher with registered handlers
 	deployer := applications.NewDeployer(rt, vaultClient, a.logger)
+	deployer.SetLogHarvester(a.logHarvester)
 	registry := operations.NewRegistry()
 
 	// 1. deploy_application
@@ -229,13 +243,50 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 		if err != nil {
 			errCode := "DEPLOYMENT_FAILED"
 			errStr := err.Error()
-			if strings.Contains(errStr, "failed health check") || strings.Contains(errStr, "exited prematurely") || strings.Contains(errStr, "unhealthy status") {
+			if strings.Contains(errStr, "IMAGE_PULL_FAILED") || strings.Contains(errStr, "failed to pull docker image") {
+				errCode = "IMAGE_PULL_FAILED"
+			} else if strings.Contains(errStr, "failed health check") || strings.Contains(errStr, "exited prematurely") || strings.Contains(errStr, "unhealthy status") {
 				errCode = "APPLICATION_STARTUP_FAILED"
 			}
+
+			failMeta := map[string]interface{}{
+				"stage":        "deploy",
+				"container_id": containerID,
+				"host_port":    0,
+				"exit_code":    0,
+				"oom_killed":   false,
+				"http_status":  0,
+				"probe_body":   "",
+				"health_log":   "",
+				"crash_logs":   "",
+			}
+			var rErr *applications.ReadinessError
+			if errors.As(err, &rErr) && rErr != nil {
+				if rErr.Stage != "" {
+					failMeta["stage"] = rErr.Stage
+				}
+				if rErr.ContainerID != "" {
+					failMeta["container_id"] = rErr.ContainerID
+				}
+				failMeta["host_port"] = rErr.HostPort
+				failMeta["exit_code"] = rErr.ExitCode
+				failMeta["oom_killed"] = rErr.OOMKilled
+				failMeta["http_status"] = rErr.HTTPStatus
+				failMeta["probe_body"] = rErr.ProbeBody
+				failMeta["health_log"] = rErr.HealthLog
+				failMeta["crash_logs"] = rErr.CrashLogs
+			}
+			failJSON, _ := json.Marshal(failMeta)
+
+			if a.logHarvester != nil {
+				a.logHarvester.EmitDeployLog(appID, instanceID, containerID, "failed", logs.SeverityError, fmt.Sprintf("Deployment failed (%s): %s", errCode, errStr), failMeta)
+			}
+
 			return &pb.OperationResponse{
 				OperationId:     op.OperationId,
 				Status:          "FAILED",
 				ErrorCode:       errCode,
+				ResultJson:      string(failJSON),
 				Message:         err.Error(),
 				CompletedAtUnix: time.Now().Unix(),
 			}, err
@@ -291,17 +342,88 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 		// Requirement 4, 5, 8:
 		// Do not use ApplicationConfig.port as HostPort.
 		// Do not fall back to payload["port"] as host_port.
-		// If Docker provides no host binding or binds to 8000, fail closed with DYNAMIC_PORT_ALLOCATION_FAILED.
-		if hostPort == 0 || hostPort == 8000 {
+		// When hostPort == 0, first inspect whether the container exited immediately so we report
+		// APPLICATION_STARTUP_FAILED with actual stderr diagnostics instead of DYNAMIC_PORT_ALLOCATION_FAILED.
+		// Always flush startup crash logs BEFORE removing the failed container.
+		if hostPort == 0 {
+			rawLogs := applications.ExtractContainerCrashLogs(ctx, rt, containerID)
+			if a.logHarvester != nil {
+				_ = a.logHarvester.FlushContainerNow(ctx, containerID, appID, instanceID, logs.ResourceTypeApplication)
+			}
+
+			if inspect != nil && (!inspect.Running || inspect.State == "exited" || inspect.State == "dead" || inspect.OOMKilled) {
+				tailLogs := tailLastLines(rawLogs, 20)
+				exitDetail := applications.FormatExitReason(inspect, rawLogs)
+				errMsg := fmt.Sprintf("container exited prematurely with %s (state: %s)", exitDetail, inspect.State)
+				if tailLogs != "" {
+					errMsg = fmt.Sprintf("%s:\n%s", errMsg, tailLogs)
+				}
+				healthLog := ""
+				if inspect.LastHealthLog != nil {
+					healthLog = inspect.LastHealthLog.Output
+				}
+				failMeta := map[string]interface{}{
+					"stage":        "port_binding",
+					"container_id": containerID,
+					"host_port":    hostPort,
+					"exit_code":    inspect.ExitCode,
+					"oom_killed":   inspect.OOMKilled,
+					"http_status":  0,
+					"probe_body":   "",
+					"health_log":   healthLog,
+					"crash_logs":   tailLogs,
+				}
+				failJSON, _ := json.Marshal(failMeta)
+				if a.logHarvester != nil {
+					a.logHarvester.EmitDeployLog(appID, instanceID, containerID, "failed", logs.SeverityError, errMsg, failMeta)
+				}
+				_ = rt.RemoveContainer(ctx, containerID, true)
+				return &pb.OperationResponse{
+					OperationId:     op.OperationId,
+					Status:          "FAILED",
+					ErrorCode:       "APPLICATION_STARTUP_FAILED",
+					ResultJson:      string(failJSON),
+					Message:         errMsg,
+					CompletedAtUnix: time.Now().Unix(),
+				}, fmt.Errorf("%s", errMsg)
+			}
+
 			errMsg := fmt.Sprintf("DEPLOYMENT_FAILED: Docker runtime did not allocate a valid dynamic host port for container %s (resolved host_port: %d, container_port: %d)", containerID, hostPort, containerPort)
+			failMeta := map[string]interface{}{
+				"stage":        "port_binding",
+				"container_id": containerID,
+				"host_port":    hostPort,
+				"exit_code":    0,
+				"oom_killed":   false,
+				"http_status":  0,
+				"probe_body":   "",
+				"health_log":   "",
+				"crash_logs":   tailLastLines(rawLogs, 20),
+			}
+			failJSON, _ := json.Marshal(failMeta)
+			if a.logHarvester != nil {
+				a.logHarvester.EmitDeployLog(appID, instanceID, containerID, "port_binding", logs.SeverityError, errMsg, failMeta)
+			}
 			_ = rt.RemoveContainer(ctx, containerID, true)
 			return &pb.OperationResponse{
 				OperationId:     op.OperationId,
 				Status:          "FAILED",
 				ErrorCode:       "DYNAMIC_PORT_ALLOCATION_FAILED",
+				ResultJson:      string(failJSON),
 				Message:         errMsg,
 				CompletedAtUnix: time.Now().Unix(),
 			}, fmt.Errorf("%s", errMsg)
+		}
+
+		if a.logHarvester != nil {
+			a.logHarvester.EmitDeployLog(appID, instanceID, containerID, "port_binding", logs.SeverityInfo, fmt.Sprintf("Bound dynamic host port 127.0.0.1:%d -> %d/tcp", hostPort, containerPort), map[string]interface{}{
+				"host_port":      hostPort,
+				"container_port": containerPort,
+			})
+			a.logHarvester.EmitDeployLog(appID, instanceID, containerID, "completed", logs.SeverityInfo, fmt.Sprintf("Application container %s deployed and running on port %d", containerID, hostPort), map[string]interface{}{
+				"host_port":      hostPort,
+				"container_port": containerPort,
+			})
 		}
 
 		resMap := map[string]interface{}{
@@ -447,10 +569,31 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 		}
 
 		if err := applications.WaitForContainerReady(ctx, rt, containerID, time.Duration(timeoutSec)*time.Second); err != nil {
+			failMeta := map[string]interface{}{
+				"stage":        "readiness",
+				"container_id": containerID,
+				"host_port":    0,
+				"exit_code":    0,
+				"oom_killed":   false,
+				"http_status":  0,
+				"probe_body":   "",
+				"health_log":   "",
+				"crash_logs":   "",
+			}
+			var rErr *applications.ReadinessError
+			if errors.As(err, &rErr) && rErr != nil {
+				failMeta["host_port"] = rErr.HostPort
+				failMeta["exit_code"] = rErr.ExitCode
+				failMeta["oom_killed"] = rErr.OOMKilled
+				failMeta["health_log"] = rErr.HealthLog
+				failMeta["crash_logs"] = rErr.CrashLogs
+			}
+			failJSON, _ := json.Marshal(failMeta)
 			return &pb.OperationResponse{
 				OperationId:     op.OperationId,
 				Status:          "FAILED",
 				ErrorCode:       "HEALTH_CHECK_FAILED",
+				ResultJson:      string(failJSON),
 				Message:         err.Error(),
 				CompletedAtUnix: time.Now().Unix(),
 			}, err
@@ -458,10 +601,30 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 
 		inspect, err := rt.InspectContainer(ctx, containerID)
 		if err != nil || inspect == nil || !inspect.Running {
+			exitCode := 0
+			oomKilled := false
+			if inspect != nil {
+				exitCode = inspect.ExitCode
+				oomKilled = inspect.OOMKilled
+			}
+			crashLogs := applications.ExtractContainerCrashLogs(ctx, rt, containerID)
+			failMeta := map[string]interface{}{
+				"stage":        "health_check",
+				"container_id": containerID,
+				"host_port":    0,
+				"exit_code":    exitCode,
+				"oom_killed":   oomKilled,
+				"http_status":  0,
+				"probe_body":   "",
+				"health_log":   "",
+				"crash_logs":   crashLogs,
+			}
+			failJSON, _ := json.Marshal(failMeta)
 			return &pb.OperationResponse{
 				OperationId:     op.OperationId,
 				Status:          "FAILED",
 				ErrorCode:       "CONTAINER_NOT_RUNNING",
+				ResultJson:      string(failJSON),
 				Message:         fmt.Sprintf("container %s is not running", containerID),
 				CompletedAtUnix: time.Now().Unix(),
 			}, fmt.Errorf("container not running")
@@ -493,30 +656,114 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 			}
 		}
 
+		var probeRes *applications.HTTPProbeResult
 		if hostPort > 0 {
-			probeCtx, probeCancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-			defer probeCancel()
 			probeURL := fmt.Sprintf("http://127.0.0.1:%d%s", hostPort, path)
-			ok, err := applications.ProbeHTTP(probeCtx, probeURL, 0)
-			if err != nil || !ok {
+			abortCheck := func() error {
+				cur, inspErr := rt.InspectContainer(ctx, containerID)
+				if inspErr == nil && cur != nil && !cur.Running {
+					return fmt.Errorf("container exited during HTTP health probe (%s)", applications.FormatExitReason(cur, ""))
+				}
+				return nil
+			}
+			probeRes = applications.ProbeHTTPWithRetry(
+				ctx,
+				probeURL,
+				0,
+				time.Duration(timeoutSec)*time.Second,
+				500*time.Millisecond,
+				abortCheck,
+			)
+			if probeRes == nil || !probeRes.OK {
 				crashLogs := applications.ExtractContainerCrashLogs(ctx, rt, containerID)
-				errMsg := fmt.Sprintf("HTTP health check failed on path %s: connection refused or probe timed out", path)
+				curInspect, _ := rt.InspectContainer(ctx, containerID)
+				exitCode := 0
+				oomKilled := false
+				healthLog := ""
+				if curInspect != nil {
+					exitCode = curInspect.ExitCode
+					oomKilled = curInspect.OOMKilled
+					if curInspect.LastHealthLog != nil {
+						healthLog = curInspect.LastHealthLog.Output
+					}
+				}
+
+				httpStatus := 0
+				probeBody := ""
+				latencyMs := int64(0)
+				probeErr := "unknown probe error"
+				attempts := 0
+				if probeRes != nil {
+					httpStatus = probeRes.StatusCode
+					probeBody = probeRes.Body
+					latencyMs = probeRes.LatencyMs
+					attempts = probeRes.Attempts
+					if probeRes.Error != "" {
+						probeErr = probeRes.Error
+					}
+				}
+
+				var errMsg string
+				if httpStatus > 0 {
+					errMsg = fmt.Sprintf("HTTP health check failed on path %s (status %d, latency %dms, attempts=%d): %s", path, httpStatus, latencyMs, attempts, probeErr)
+					if probeBody != "" {
+						errMsg = fmt.Sprintf("%s\n--- Response Body ---\n%s", errMsg, probeBody)
+					}
+				} else {
+					errMsg = fmt.Sprintf("HTTP health check failed on path %s (latency %dms, attempts=%d): %s", path, latencyMs, attempts, probeErr)
+				}
 				if crashLogs != "" {
 					errMsg = fmt.Sprintf("%s\n--- Application Output ---\n%s", errMsg, crashLogs)
 				}
+
+				failMeta := map[string]interface{}{
+					"stage":        "health_check",
+					"container_id": containerID,
+					"host_port":    hostPort,
+					"path":         path,
+					"http_status":  httpStatus,
+					"probe_body":   probeBody,
+					"latency_ms":   latencyMs,
+					"attempts":     attempts,
+					"probe_error":  probeErr,
+					"exit_code":    exitCode,
+					"oom_killed":   oomKilled,
+					"health_log":   healthLog,
+					"crash_logs":   crashLogs,
+				}
+				failJSON, _ := json.Marshal(failMeta)
+
 				return &pb.OperationResponse{
 					OperationId:     op.OperationId,
 					Status:          "FAILED",
 					ErrorCode:       "APPLICATION_STARTUP_FAILED",
+					ResultJson:      string(failJSON),
 					Message:         errMsg,
 					CompletedAtUnix: time.Now().Unix(),
 				}, fmt.Errorf("%s", errMsg)
 			}
 		}
 
+		okMeta := map[string]interface{}{
+			"container_id": containerID,
+			"host_port":    hostPort,
+			"path":         path,
+			"status":       "HEALTHY",
+		}
+		if probeRes != nil {
+			okMeta["http_status"] = probeRes.StatusCode
+			okMeta["latency_ms"] = probeRes.LatencyMs
+			okMeta["attempts"] = probeRes.Attempts
+			if probeRes.Body != "" {
+				okMeta["probe_body"] = probeRes.Body
+			}
+		}
+		okJSON, _ := json.Marshal(okMeta)
+
 		return &pb.OperationResponse{
 			OperationId:     op.OperationId,
 			Status:          "SUCCEEDED",
+			ResultJson:      string(okJSON),
 			Message:         fmt.Sprintf("Application container %s is healthy", containerID),
 			CompletedAtUnix: time.Now().Unix(),
 		}, nil
@@ -638,6 +885,19 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 			}, err
 		}
 
+		// Update dynamic Caddy access log domainMap so custom domains attribute HTTP logs to canonical App UUID
+		appResID := ""
+		if aID, ok := payload["application_id"].(string); ok && strings.TrimSpace(aID) != "" {
+			appResID = strings.TrimSpace(aID)
+		} else if rID, ok := payload["resource_id"].(string); ok && strings.TrimSpace(rID) != "" {
+			appResID = strings.TrimSpace(rID)
+		} else if strings.TrimSpace(op.ResourceId) != "" && !strings.EqualFold(strings.TrimSpace(op.ResourceId), strings.TrimSpace(domain)) {
+			appResID = strings.TrimSpace(op.ResourceId)
+		}
+		if appResID != "" && a.logHarvester != nil {
+			a.logHarvester.UpdateDomainMapping(domain, appResID)
+		}
+
 		urlScheme := "https"
 		if !tlsEnabled || tlsMode == "none" || tlsMode == "off" || tlsMode == "http" {
 			urlScheme = "http"
@@ -690,6 +950,9 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 				Message:         fmt.Sprintf("failed to remove route for domain %s: %v", domain, err),
 				CompletedAtUnix: time.Now().Unix(),
 			}, err
+		}
+		if a.logHarvester != nil {
+			a.logHarvester.RemoveDomainMapping(domain)
 		}
 
 		resData := map[string]interface{}{
@@ -2875,15 +3138,34 @@ func NewAgentWithRuntime(cfg *Config, customRT runtime.ContainerRuntime, logger 
 		cfg.AgentKey,
 		a.logger,
 	)
-	a.logHarvester = logs.NewHarvesterWithAuth(
-		rt,
-		cfg.ControlPlaneHTTPURL,
-		cfg.AgentKey,
-		cfg.NodeID,
-		100,
-		5*time.Second,
-		a.logger,
-	)
+	a.eventsWatcher = runtime.NewEventsWatcher(runtime.EventsWatcherConfig{
+		Runtime:         rt,
+		ControlPlaneURL: cfg.ControlPlaneHTTPURL,
+		AgentKey:        cfg.AgentKey,
+		NodeID:          cfg.NodeID,
+		SystemLogSink: func(resourceType, resourceID, deploymentID, containerID, severity, message string, structuredData map[string]interface{}, ts time.Time) {
+			if a.logHarvester == nil {
+				return
+			}
+			tsCopy := ts
+			a.logHarvester.EnqueueLog(logs.LogItem{
+				ResourceType:   resourceType,
+				ResourceID:     resourceID,
+				DeploymentID:   deploymentID,
+				ContainerID:    containerID,
+				Stream:         logs.StreamSystem,
+				Severity:       severity,
+				Message:        message,
+				StructuredData: structuredData,
+				Timestamp:      &tsCopy,
+			})
+		},
+		LogTailExtractor: func(ctx context.Context, containerID string, maxLines int) string {
+			raw := applications.ExtractContainerCrashLogs(ctx, rt, containerID)
+			return tailLastLines(raw, maxLines)
+		},
+		Logger: a.logger,
+	})
 
 	// Initialize real database PTY shell streaming service if configured
 	if cfg.ShellListenAddr != "" {
@@ -2937,6 +3219,13 @@ func (a *Agent) Start(parentCtx context.Context) error {
 		go func() {
 			defer a.wg.Done()
 			a.logHarvester.Start(a.ctx)
+		}()
+	}
+	if a.eventsWatcher != nil {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.eventsWatcher.Start(a.ctx)
 		}()
 	}
 
@@ -3025,6 +3314,11 @@ func (a *Agent) Logger() *slog.Logger {
 // Dispatcher returns the configured operation dispatcher.
 func (a *Agent) Dispatcher() *operations.Dispatcher {
 	return a.dispatcher
+}
+
+// LogHarvester returns the configured log harvester.
+func (a *Agent) LogHarvester() *logs.Harvester {
+	return a.logHarvester
 }
 
 func extractResourceID(op *pb.OperationEnvelope, fallbackKeys ...string) string {
@@ -3154,4 +3448,16 @@ func extractExternalPort(payload map[string]interface{}) int {
 		}
 	}
 	return 0
+}
+
+func tailLastLines(raw string, maxLines int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxLines <= 0 {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) <= maxLines {
+		return trimmed
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }

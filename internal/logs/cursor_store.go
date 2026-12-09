@@ -15,6 +15,23 @@ import (
 // DefaultMaxCursorEntries bounds memory and file size to prevent unbounded growth.
 const DefaultMaxCursorEntries = 500
 
+// CaddyAccessLogCursorKey is the durable cursor store key used to persist Caddy access log inode + byte offset.
+const CaddyAccessLogCursorKey = "__caddy_access_log__"
+
+// FileOffsetCursor tracks durable file identity (inode/fileID) and byte offset across agent restarts.
+type FileOffsetCursor struct {
+	Offset int64  `json:"offset"`
+	Inode  uint64 `json:"inode,omitempty"`
+	FileID string `json:"file_id,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+}
+
+// FileOffsetStore is an optional extension of CursorStore for durable byte-offset persistence (e.g. Caddy access logs).
+type FileOffsetStore interface {
+	GetFileOffset(key string) (FileOffsetCursor, bool)
+	SetFileOffset(key string, cursor FileOffsetCursor) error
+}
+
 // CursorStore defines the interface for tracking acknowledged container log timestamps.
 type CursorStore interface {
 	Get(containerID string) (time.Time, bool)
@@ -28,18 +45,20 @@ type CursorStore interface {
 
 // CursorFilePayload defines the versioned JSON schema stored on disk.
 type CursorFilePayload struct {
-	Version   int                  `json:"version"`
-	UpdatedAt string               `json:"updated_at"`
-	Cursors   map[string]time.Time `json:"cursors"`
+	Version     int                         `json:"version"`
+	UpdatedAt   string                      `json:"updated_at"`
+	Cursors     map[string]time.Time        `json:"cursors"`
+	FileOffsets map[string]FileOffsetCursor `json:"file_offsets,omitempty"`
 }
 
-// FileCursorStore provides atomic on-disk persistence for container log checkpoints.
+// FileCursorStore provides atomic on-disk persistence for container log checkpoints and file offsets.
 type FileCursorStore struct {
-	mu         sync.RWMutex
-	filePath   string
-	cursors    map[string]time.Time
-	maxEntries int
-	logger     *slog.Logger
+	mu          sync.RWMutex
+	filePath    string
+	cursors     map[string]time.Time
+	fileOffsets map[string]FileOffsetCursor
+	maxEntries  int
+	logger      *slog.Logger
 }
 
 // NewFileCursorStore constructs a FileCursorStore.
@@ -52,10 +71,11 @@ func NewFileCursorStore(filePath string, maxEntries int, logger *slog.Logger) *F
 		logger = slog.Default()
 	}
 	return &FileCursorStore{
-		filePath:   filePath,
-		cursors:    make(map[string]time.Time),
-		maxEntries: maxEntries,
-		logger:     logger.With("component", "log_cursor_store"),
+		filePath:    filePath,
+		cursors:     make(map[string]time.Time),
+		fileOffsets: make(map[string]FileOffsetCursor),
+		maxEntries:  maxEntries,
+		logger:      logger.With("component", "log_cursor_store"),
 	}
 }
 
@@ -84,6 +104,28 @@ func (s *FileCursorStore) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.cursors)
+}
+
+// GetFileOffset retrieves a persisted file offset checkpoint (e.g. for Caddy access logs).
+func (s *FileCursorStore) GetFileOffset(key string) (FileOffsetCursor, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cur, ok := s.fileOffsets[key]
+	return cur, ok
+}
+
+// SetFileOffset updates and atomically persists a file offset checkpoint.
+func (s *FileCursorStore) SetFileOffset(key string, cursor FileOffsetCursor) error {
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if s.fileOffsets == nil {
+		s.fileOffsets = make(map[string]FileOffsetCursor)
+	}
+	s.fileOffsets[key] = cursor
+	s.mu.Unlock()
+	return s.Save()
 }
 
 // Commit updates checkpoints for containers in an acknowledged batch and persists to disk.
@@ -171,8 +213,14 @@ func (s *FileCursorStore) Load() error {
 	for k, v := range payload.Cursors {
 		s.cursors[k] = v
 	}
+	if s.fileOffsets == nil {
+		s.fileOffsets = make(map[string]FileOffsetCursor)
+	}
+	for k, v := range payload.FileOffsets {
+		s.fileOffsets[k] = v
+	}
 
-	s.logger.Info("log_cursors_loaded_successfully", "path", s.filePath, "count", len(s.cursors))
+	s.logger.Info("log_cursors_loaded_successfully", "path", s.filePath, "count", len(s.cursors), "file_offsets", len(s.fileOffsets))
 	return nil
 }
 
@@ -190,6 +238,12 @@ func (s *FileCursorStore) Save() error {
 	}
 	for k, v := range s.cursors {
 		payload.Cursors[k] = v
+	}
+	if len(s.fileOffsets) > 0 {
+		payload.FileOffsets = make(map[string]FileOffsetCursor, len(s.fileOffsets))
+		for k, v := range s.fileOffsets {
+			payload.FileOffsets[k] = v
+		}
 	}
 	s.mu.RUnlock()
 

@@ -77,23 +77,42 @@ type ContainerSummary struct {
 	Created int64             `json:"created"`
 }
 
+// HealthLogEntry captures a single Docker container healthcheck execution result.
+type HealthLogEntry struct {
+	Start    time.Time `json:"start,omitempty"`
+	End      time.Time `json:"end,omitempty"`
+	ExitCode int       `json:"exit_code"`
+	Output   string    `json:"output"`
+}
+
 // ContainerInspect contains detailed container status and configuration.
 type ContainerInspect struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Image        string            `json:"image"`
-	State        string            `json:"state"`
-	Running      bool              `json:"running"`
-	ExitCode     int               `json:"exit_code"`
-	StateError   string            `json:"state_error,omitempty"`
-	OOMKilled    bool              `json:"oom_killed,omitempty"`
-	Cmd          []string          `json:"cmd,omitempty"`
-	Entrypoint   []string          `json:"entrypoint,omitempty"`
-	Health       string            `json:"health,omitempty"`
-	RestartCount int               `json:"restart_count,omitempty"`
-	Labels       map[string]string `json:"labels"`
-	IPAddress    string            `json:"ip_address"`
-	Ports        map[string]string `json:"ports,omitempty"` // containerPort -> hostPort
-	StartedAt    time.Time         `json:"started_at"`
-	FinishedAt   time.Time         `json:"finished_at"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	State         string            `json:"state"`
+	Running       bool              `json:"running"`
+	ExitCode      int               `json:"exit_code"`
+	StateError    string            `json:"state_error,omitempty"`
+	OOMKilled     bool              `json:"oom_killed,omitempty"`
+	Cmd           []string          `json:"cmd,omitempty"`
+	Entrypoint    []string          `json:"entrypoint,omitempty"`
+	Health        string            `json:"health,omitempty"`
+	FailingStreak int               `json:"failing_streak,omitempty"`
+	HealthLog     []HealthLogEntry  `json:"health_log,omitempty"`
+	LastHealthLog *HealthLogEntry   `json:"last_health_log,omitempty"`
+	RestartCount  int               `json:"restart_count,omitempty"`
+	Labels        map[string]string `json:"labels"`
+	IPAddress     string            `json:"ip_address"`
+	Ports         map[string]string `json:"ports,omitempty"` // containerPort -> hostPort
+	StartedAt     time.Time         `json:"started_at"`
+	FinishedAt    time.Time         `json:"finished_at"`
+}
+
+// ContainerEvent represents a lifecycle event emitted by the container runtime.
+type ContainerEvent struct {
+	ContainerID string            `json:"container_id"`
+	Action      string            `json:"action"`
+	Time        time.Time         `json:"time"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
 }

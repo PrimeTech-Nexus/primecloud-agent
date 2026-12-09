@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/primecloud/primecloud-agent/internal/logs"
 	"github.com/primecloud/primecloud-agent/internal/network"
 	"github.com/primecloud/primecloud-agent/internal/runtime"
 	"github.com/primecloud/primecloud-agent/internal/vault"
@@ -124,10 +125,11 @@ func parseResourceLimitsImpl(limits *runtime.ResourceLimits, cpuStr, memStr stri
 
 // Deployer orchestrates deployment, secret resolution, and container execution.
 type Deployer struct {
-	rt          runtime.ContainerRuntime
-	vaultClient *vault.Client
-	netMgr      *network.Manager
-	logger      *slog.Logger
+	rt           runtime.ContainerRuntime
+	vaultClient  *vault.Client
+	netMgr       *network.Manager
+	logHarvester *logs.Harvester
+	logger       *slog.Logger
 }
 
 // NewDeployer constructs a Deployer instance.
@@ -145,6 +147,18 @@ func NewDeployer(rt runtime.ContainerRuntime, vaultClient *vault.Client, logger 
 // SetNetworkManager sets the ManagedDataNetworkManager for environment network attachment.
 func (d *Deployer) SetNetworkManager(mgr *network.Manager) {
 	d.netMgr = mgr
+}
+
+// SetLogHarvester attaches a log Harvester for emitting deploy-stage system logs and flushing crash logs before removal.
+func (d *Deployer) SetLogHarvester(h *logs.Harvester) {
+	d.logHarvester = h
+}
+
+func (d *Deployer) emitStageLog(appID, instanceID, containerID, stage, severity, msg string, extra map[string]interface{}) {
+	if d.logHarvester == nil {
+		return
+	}
+	d.logHarvester.EmitDeployLog(appID, instanceID, containerID, stage, severity, msg, extra)
 }
 
 // Deploy executes the deploy_application operation workflow.
@@ -266,6 +280,9 @@ func (d *Deployer) Deploy(
 
 	// 2. Pull container image before creation
 	d.logger.Info("docker_image_pulling", "image", imageToPull)
+	d.emitStageLog(appID, instanceID, "", "image_pull", logs.SeverityInfo, fmt.Sprintf("Pulling container image %s", imageToPull), map[string]interface{}{
+		"image": imageToPull,
+	})
 	authStr := d.resolveGHCRAuth(ctx)
 	if authStr != "" {
 		d.logger.Info("registry_auth_resolved", "registry", "ghcr.io")
@@ -274,9 +291,20 @@ func (d *Deployer) Deploy(
 	}
 	if err := d.rt.PullImageWithAuth(ctx, imageToPull, authStr); err != nil {
 		d.logger.Error("docker_image_pull_failed", "image", imageToPull, "error", err)
-		return "", fmt.Errorf("failed to pull docker image %s: %w", imageToPull, err)
+		d.emitStageLog(appID, instanceID, "", "image_pull", logs.SeverityError, fmt.Sprintf("Failed to pull image %s: %v", imageToPull, err), map[string]interface{}{
+			"image": imageToPull,
+			"error": err.Error(),
+		})
+		return "", &ReadinessError{
+			Stage:   "image_pull",
+			Message: fmt.Sprintf("failed to pull docker image %s: %v", imageToPull, err),
+			Err:     err,
+		}
 	}
 	d.logger.Info("docker_image_pulled", "image", imageToPull)
+	d.emitStageLog(appID, instanceID, "", "image_pull", logs.SeverityInfo, fmt.Sprintf("Pulled container image %s successfully", imageToPull), map[string]interface{}{
+		"image": imageToPull,
+	})
 
 	// 3. Prepare container config
 	containerName := fmt.Sprintf("pc-app-%s-%s", appID, instanceID)
@@ -394,6 +422,11 @@ func (d *Deployer) Deploy(
 		ImageDigest:    payload.ImageDigest,
 		Command:        payload.Command,
 		Env:            finalEnv,
+		Labels: map[string]string{
+			"primecloud.resource_id":   appID,
+			"primecloud.resource_type": "application",
+			"primecloud.deployment_id": instanceID,
+		},
 		Ports:          portsMap,
 		Binds:          binds,
 		HealthCheckCmd: payload.HealthCheckCmd,
@@ -413,14 +446,33 @@ func (d *Deployer) Deploy(
 	// 4. Create Container
 	containerID, err := d.rt.CreateContainer(ctx, cfg, limits, profile)
 	if err != nil {
-		return "", fmt.Errorf("failed to create application container: %w", err)
+		d.emitStageLog(appID, instanceID, "", "container_start", logs.SeverityError, fmt.Sprintf("Failed to create container %s: %v", containerName, err), map[string]interface{}{
+			"error": err.Error(),
+		})
+		return "", &ReadinessError{
+			Stage:   "container_start",
+			Message: fmt.Sprintf("failed to create application container: %v", err),
+			Err:     err,
+		}
 	}
 
 	// 4. Start Container
 	if err := d.rt.StartContainer(ctx, containerID); err != nil {
+		if d.logHarvester != nil {
+			_ = d.logHarvester.FlushContainerNow(ctx, containerID, appID, instanceID, logs.ResourceTypeApplication)
+		}
 		_ = d.rt.RemoveContainer(ctx, containerID, true)
-		return "", fmt.Errorf("failed to start application container: %w", err)
+		d.emitStageLog(appID, instanceID, containerID, "container_start", logs.SeverityError, fmt.Sprintf("Failed to start container %s: %v", containerID, err), map[string]interface{}{
+			"error": err.Error(),
+		})
+		return "", &ReadinessError{
+			Stage:       "container_start",
+			ContainerID: containerID,
+			Message:     fmt.Sprintf("failed to start application container: %v", err),
+			Err:         err,
+		}
 	}
+	d.emitStageLog(appID, instanceID, containerID, "container_start", logs.SeverityInfo, fmt.Sprintf("Container %s started; waiting for readiness", containerID), nil)
 
 	// 5. Health check poll
 	waitTimeout := 60 * time.Second
@@ -428,11 +480,21 @@ func (d *Deployer) Deploy(
 		waitTimeout = time.Duration(payload.HealthTimeoutSec) * time.Second
 	}
 
+	d.emitStageLog(appID, instanceID, containerID, "readiness", logs.SeverityInfo, fmt.Sprintf("Running readiness checks (timeout=%ds)", int(waitTimeout.Seconds())), nil)
 	if err := WaitForContainerReady(ctx, d.rt, containerID, waitTimeout); err != nil {
 		d.logger.Warn("application_healthcheck_failed", "container_id", containerID, "error", err)
-		// We do not silently drop; report error
+		d.emitStageLog(appID, instanceID, containerID, "readiness", logs.SeverityError, fmt.Sprintf("Container failed readiness check: %v", err), map[string]interface{}{
+			"error": err.Error(),
+		})
+		// Flush startup crash logs to Control Plane BEFORE removing the orphaned health-failed container
+		if d.logHarvester != nil {
+			_ = d.logHarvester.FlushContainerNow(ctx, containerID, appID, instanceID, logs.ResourceTypeApplication)
+		}
+		// Clean up orphaned health-failed container consistently
+		_ = d.rt.RemoveContainer(ctx, containerID, true)
 		return containerID, fmt.Errorf("container started but failed health check: %w", err)
 	}
+	d.emitStageLog(appID, instanceID, containerID, "readiness", logs.SeverityInfo, fmt.Sprintf("Container %s passed readiness check", containerID), nil)
 
 	// 6. Network configuration log
 	// Container was attached directly to pc-net-<environmentID> at creation time with 0 bridge exposure.

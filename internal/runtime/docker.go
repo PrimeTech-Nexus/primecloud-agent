@@ -14,6 +14,7 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	dockerNetwork "github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/registry"
@@ -25,6 +26,12 @@ import (
 // StreamingContainerRuntime extends ContainerRuntime with streaming execution capabilities.
 type StreamingContainerRuntime interface {
 	ExecContainerStream(ctx context.Context, containerID string, cmd []string, env []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) (exitCode int, err error)
+}
+
+// ContainerEventsSubscriber is an optional interface implemented by runtimes that support
+// real-time container lifecycle event subscriptions.
+type ContainerEventsSubscriber interface {
+	SubscribeContainerEvents(ctx context.Context) (<-chan ContainerEvent, <-chan error)
 }
 
 // ContainerRuntime specifies the abstraction contract for container lifecycle on compute nodes.
@@ -174,25 +181,119 @@ func GetGHCRAuth() string {
 	return ""
 }
 
+// dockerPullStreamEvent represents a single JSON frame in Docker's ImagePull HTTP response stream.
+type dockerPullStreamEvent struct {
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	ErrorDetail struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"errorDetail"`
+}
+
+// ParseDockerPullStream decodes Docker ImagePull JSON stream frames and returns an explicit
+// IMAGE_PULL_FAILED error if any frame contains an error or errorDetail.message.
+func ParseDockerPullStream(r io.Reader) error {
+	if r == nil {
+		return nil
+	}
+	dec := json.NewDecoder(r)
+	for {
+		var ev dockerPullStreamEvent
+		if err := dec.Decode(&ev); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return fmt.Errorf("IMAGE_PULL_FAILED: failed decoding docker pull stream: %w", err)
+		}
+		errMsg := strings.TrimSpace(ev.ErrorDetail.Message)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(ev.Error)
+		}
+		if errMsg != "" {
+			lower := strings.ToLower(errMsg)
+			switch {
+			case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "denied") || strings.Contains(lower, "authentication required") || strings.Contains(lower, "401") || strings.Contains(lower, "403"):
+				return fmt.Errorf("IMAGE_PULL_FAILED (registry authentication error): %s", errMsg)
+			case strings.Contains(lower, "manifest unknown") || strings.Contains(lower, "not found") || strings.Contains(lower, "name unknown") || strings.Contains(lower, "404"):
+				return fmt.Errorf("IMAGE_PULL_FAILED (manifest not found): %s", errMsg)
+			default:
+				return fmt.Errorf("IMAGE_PULL_FAILED: %s", errMsg)
+			}
+		}
+	}
+}
+
+// isTransientPullError returns true for transient network / registry 5xx errors eligible for 1 retry.
+func isTransientPullError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	// Never retry permanent auth or manifest-not-found errors
+	if strings.Contains(lower, "authentication error") || strings.Contains(lower, "manifest not found") ||
+		strings.Contains(lower, "unauthorized") || strings.Contains(lower, "denied") ||
+		strings.Contains(lower, "manifest unknown") {
+		return false
+	}
+	transientPatterns := []string{
+		"timeout", "timed out", "connection reset", "connection refused",
+		"unexpected eof", "eof", "temporary failure", "tls handshake",
+		"500", "502", "503", "504", "bad gateway", "service unavailable",
+		"gateway timeout", "internal server error", "i/o timeout",
+		"context canceled", "code = canceled",
+	}
+	for _, pat := range transientPatterns {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 // PullImage pulls an image from the container registry (e.g. by tag or digest).
 func (d *DockerRuntime) PullImage(ctx context.Context, imageRef string) error {
 	authStr := GetGHCRAuth()
 	return d.PullImageWithAuth(ctx, imageRef, authStr)
 }
 
-// PullImageWithAuth pulls an image using base64-encoded registry authentication.
+// PullImageWithAuth pulls an image using base64-encoded registry authentication, parses
+// Docker's JSON response stream for embedded errors, retries transient GHCR network/5xx
+// failures once after 2 seconds, and verifies local image presence via ImageInspectWithRaw.
 func (d *DockerRuntime) PullImageWithAuth(ctx context.Context, imageRef string, authBase64 string) error {
 	pullOpts := image.PullOptions{}
 	if authBase64 != "" {
 		pullOpts.RegistryAuth = authBase64
 	}
-	reader, err := d.cli.ImagePull(ctx, imageRef, pullOpts)
-	if err != nil {
-		return fmt.Errorf("failed to pull image %s: %w", imageRef, err)
+
+	attemptPull := func() error {
+		reader, err := d.cli.ImagePull(ctx, imageRef, pullOpts)
+		if err != nil {
+			return fmt.Errorf("IMAGE_PULL_FAILED: failed to pull image %s: %w", imageRef, err)
+		}
+		defer reader.Close()
+		if err := ParseDockerPullStream(reader); err != nil {
+			return fmt.Errorf("failed to pull image %s: %w", imageRef, err)
+		}
+		return nil
 	}
-	defer reader.Close()
-	if _, err := io.Copy(io.Discard, reader); err != nil {
-		return fmt.Errorf("failed reading pull response for image %s: %w", imageRef, err)
+
+	err := attemptPull()
+	if err != nil && isTransientPullError(err) && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("IMAGE_PULL_FAILED: context cancelled before retry for %s: %w", imageRef, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+		err = attemptPull()
+	}
+	if err != nil {
+		return err
+	}
+
+	// Verify the pulled image actually exists locally before proceeding to container creation
+	if _, _, inspectErr := d.cli.ImageInspectWithRaw(ctx, imageRef); inspectErr != nil {
+		return fmt.Errorf("IMAGE_PULL_FAILED: image %s not present locally after pull verification: %w", imageRef, inspectErr)
 	}
 	return nil
 }
@@ -528,6 +629,25 @@ func (d *DockerRuntime) InspectContainer(ctx context.Context, containerID string
 
 	if inspect.State.Health != nil {
 		res.Health = inspect.State.Health.Status
+		res.FailingStreak = inspect.State.Health.FailingStreak
+		if len(inspect.State.Health.Log) > 0 {
+			res.HealthLog = make([]HealthLogEntry, 0, len(inspect.State.Health.Log))
+			for _, entry := range inspect.State.Health.Log {
+				if entry == nil {
+					continue
+				}
+				res.HealthLog = append(res.HealthLog, HealthLogEntry{
+					Start:    entry.Start,
+					End:      entry.End,
+					ExitCode: entry.ExitCode,
+					Output:   strings.TrimSpace(entry.Output),
+				})
+			}
+			if len(res.HealthLog) > 0 {
+				last := res.HealthLog[len(res.HealthLog)-1]
+				res.LastHealthLog = &last
+			}
+		}
 	}
 	res.RestartCount = inspect.RestartCount
 
@@ -593,6 +713,83 @@ func (d *DockerRuntime) GetContainerLogsSince(ctx context.Context, containerID s
 		opts.Since = since
 	}
 	return d.cli.ContainerLogs(ctx, containerID, opts)
+}
+
+// StreamContainerLogs follows live stdout/stderr logs from a container starting from since.
+func (d *DockerRuntime) StreamContainerLogs(ctx context.Context, containerID string, since string) (io.ReadCloser, error) {
+	opts := container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Follow:     true,
+		Timestamps: true,
+	}
+	if since != "" {
+		opts.Since = since
+	}
+	return d.cli.ContainerLogs(ctx, containerID, opts)
+}
+
+// SubscribeContainerEvents streams Docker container lifecycle events until ctx is cancelled.
+func (d *DockerRuntime) SubscribeContainerEvents(ctx context.Context) (<-chan ContainerEvent, <-chan error) {
+	outEvents := make(chan ContainerEvent, 64)
+	outErrs := make(chan error, 1)
+
+	if d == nil || d.cli == nil {
+		close(outEvents)
+		outErrs <- fmt.Errorf("docker client is nil")
+		close(outErrs)
+		return outEvents, outErrs
+	}
+
+	filterArgs := filters.NewArgs(
+		filters.Arg("type", "container"),
+	)
+	msgCh, errCh := d.cli.Events(ctx, types.EventsOptions{
+		Filters: filterArgs,
+	})
+
+	go func() {
+		defer close(outEvents)
+		defer close(outErrs)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case err, ok := <-errCh:
+				if ok && err != nil {
+					outErrs <- err
+				}
+				return
+			case msg, ok := <-msgCh:
+				if !ok {
+					return
+				}
+				ts := time.Now().UTC()
+				if msg.TimeNano > 0 {
+					ts = time.Unix(0, msg.TimeNano).UTC()
+				} else if msg.Time > 0 {
+					ts = time.Unix(msg.Time, 0).UTC()
+				}
+				attrs := make(map[string]string, len(msg.Actor.Attributes))
+				for k, v := range msg.Actor.Attributes {
+					attrs[k] = v
+				}
+				ev := ContainerEvent{
+					ContainerID: msg.Actor.ID,
+					Action:      string(msg.Action),
+					Time:        ts,
+					Attributes:  attrs,
+				}
+				select {
+				case outEvents <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+
+	return outEvents, outErrs
 }
 
 // GetContainerStats returns a stream of container resource usage statistics.
