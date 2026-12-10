@@ -711,6 +711,10 @@ func (d *DockerRuntime) GetContainerLogsSince(ctx context.Context, containerID s
 	}
 	if since != "" {
 		opts.Since = since
+	} else {
+		// Bound initial backfill when no durable cursor exists yet so long-running
+		// containers do not flood the harvester ring buffer on agent startup.
+		opts.Tail = "200"
 	}
 	return d.cli.ContainerLogs(ctx, containerID, opts)
 }
@@ -725,6 +729,10 @@ func (d *DockerRuntime) StreamContainerLogs(ctx context.Context, containerID str
 	}
 	if since != "" {
 		opts.Since = since
+	} else {
+		// Bound initial backfill when no durable cursor exists yet so long-running
+		// containers do not flood the harvester ring buffer on agent startup.
+		opts.Tail = "200"
 	}
 	return d.cli.ContainerLogs(ctx, containerID, opts)
 }

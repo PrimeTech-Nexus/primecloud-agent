@@ -137,6 +137,8 @@ type Harvester struct {
 	cursorStore          CursorStore
 	caddyTailer          *CaddyLogTailer
 	streamMgr            *ContainerStreamManager
+	lastDropWarnAt       time.Time
+	droppedSinceWarn     int
 }
 
 // NewHarvester constructs a Harvester instance.
@@ -199,7 +201,7 @@ func NewHarvesterWithAuth(
 		controlPlaneURL:      cleanURL,
 		agentKey:             agentKey,
 		nodeID:               nodeID,
-		httpClient:           &http.Client{Timeout: 10 * time.Second},
+		httpClient:           &http.Client{Timeout: 15 * time.Second},
 		batchSize:            batchSize,
 		batchInterval:        batchInterval,
 		flushInterval:        DefaultFlushInterval,
@@ -406,10 +408,16 @@ func (h *Harvester) EnqueueLog(item LogItem) {
 	item.Severity = NormalizeSeverity(item.Severity)
 
 	h.mu.Lock()
-	// Backpressure: drop oldest logs if buffer exceeds max limit
+	// Backpressure: drop oldest logs if buffer exceeds max limit (rate-limit warning)
 	if len(h.buffer) >= h.maxBuffer {
 		h.buffer = h.buffer[1:]
-		h.logger.Warn("log_buffer_backpressure_drop_oldest")
+		h.droppedSinceWarn++
+		now := time.Now()
+		if h.lastDropWarnAt.IsZero() || now.Sub(h.lastDropWarnAt) >= 10*time.Second {
+			h.logger.Warn("log_buffer_backpressure_drop_oldest", "dropped_count", h.droppedSinceWarn, "buffer_limit", h.maxBuffer)
+			h.droppedSinceWarn = 0
+			h.lastDropWarnAt = now
+		}
 	}
 
 	h.buffer = append(h.buffer, item)
@@ -1075,14 +1083,14 @@ func (h *Harvester) Start(ctx context.Context) {
 			cancelIngress()
 
 		case <-flushTicker.C:
-			flushCtx, cancelFlush := context.WithTimeout(ctx, 5*time.Second)
+			flushCtx, cancelFlush := context.WithTimeout(ctx, 15*time.Second)
 			if err := h.DrainBatches(flushCtx); err != nil {
 				h.logger.Warn("log_flush_failed", "error", err)
 			}
 			cancelFlush()
 
 		case <-h.flushWakeCh:
-			flushCtx, cancelFlush := context.WithTimeout(ctx, 5*time.Second)
+			flushCtx, cancelFlush := context.WithTimeout(ctx, 15*time.Second)
 			if err := h.DrainBatches(flushCtx); err != nil {
 				h.logger.Warn("log_flush_failed", "error", err)
 			}
