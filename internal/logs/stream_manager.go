@@ -29,6 +29,13 @@ const (
 	DefaultContainerBurstLines = 250.0
 	// rateLimitNoticeInterval controls how often a suppressed-lines summary warning is emitted per container.
 	rateLimitNoticeInterval = 10 * time.Second
+	// sustainedFloodThreshold trips the zero-CPU flood circuit breaker when a container
+	// emits this many suppressed lines inside a single rate-limit window.
+	sustainedFloodThreshold = 500
+	// floodCooldownBase is the initial pause duration when a sustained flood trips the breaker.
+	floodCooldownBase = 30 * time.Second
+	// floodCooldownMax caps repeated flood pause backoff.
+	floodCooldownMax = 60 * time.Second
 )
 
 // containerRateLimiter implements a simple per-container token bucket.
@@ -288,20 +295,64 @@ func (m *ContainerStreamManager) attachContainer(
 }
 
 func (m *ContainerStreamManager) runContainerStream(ctx context.Context, follower ContainerLogsFollower, entry *managedStream) {
-	sinceCursor, lastAcked, hasAcked, pendingMax := m.harvester.getContainerCursorState(entry.containerID)
+	consecutiveFloods := 0
+	for {
+		floodTripped := m.runContainerStreamSession(ctx, follower, entry, consecutiveFloods)
+		if !floodTripped || ctx.Err() != nil {
+			return
+		}
+		consecutiveFloods++
+		pause := floodCooldownBase
+		if consecutiveFloods >= 2 {
+			pause = floodCooldownMax
+		}
 
-	reader, err := follower.StreamContainerLogs(ctx, entry.containerID, sinceCursor)
+		// Jump cursor forward over the flood window so dockerd and the agent burn 0% CPU during cooldown.
+		m.harvester.updatePendingWatermark(entry.containerID, time.Now().UTC())
+
+		timer := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			// Advance cursor again to right before re-attach so lines produced during the pause are skipped.
+			m.harvester.updatePendingWatermark(entry.containerID, time.Now().UTC())
+		}
+	}
+}
+
+func (m *ContainerStreamManager) runContainerStreamSession(
+	ctx context.Context,
+	follower ContainerLogsFollower,
+	entry *managedStream,
+	consecutiveFloods int,
+) bool {
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
+
+	sinceCursor, lastAcked, hasAcked, pendingMax := m.harvester.getContainerCursorState(entry.containerID)
+	if consecutiveFloods > 0 {
+		// After a flood cooldown, resume strictly from now so we never replay the flood backlog.
+		nowTS := time.Now().UTC()
+		sinceCursor = nowTS.Format(time.RFC3339Nano)
+		if nowTS.After(pendingMax) {
+			pendingMax = nowTS
+		}
+	}
+
+	reader, err := follower.StreamContainerLogs(sessionCtx, entry.containerID, sinceCursor)
 	if err != nil {
 		if ctx.Err() == nil {
 			m.logger.Debug("container_log_stream_open_failed", "container_id", entry.containerID, "error", err)
 		}
-		return
+		return false
 	}
 	defer reader.Close()
 
-	// Ensure reader unblocks immediately when ctx is cancelled
+	// Ensure reader unblocks immediately when sessionCtx is cancelled
 	go func() {
-		<-ctx.Done()
+		<-sessionCtx.Done()
 		_ = reader.Close()
 	}()
 
@@ -311,9 +362,10 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 		newMaxSeen = pendingMax
 	}
 	limiter := newContainerRateLimiter(DefaultContainerMaxLinesPerSec, DefaultContainerBurstLines)
+	floodTripped := false
 
 	emitItems := func(items []LogItem) {
-		if len(items) == 0 {
+		if len(items) == 0 || floodTripped {
 			return
 		}
 		aggregated := AggregateMultilineItems(items)
@@ -333,8 +385,32 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 			}
 			allowed, emitNotice, suppressedCount := limiter.Allow(now)
 			if !allowed {
-				if emitNotice {
+				if emitNotice || limiter.suppressed >= sustainedFloodThreshold {
+					totalSuppressed := suppressedCount
+					if totalSuppressed == 0 {
+						totalSuppressed = limiter.suppressed
+						limiter.suppressed = 0
+					}
 					noticeTS := now.UTC()
+					if totalSuppressed >= sustainedFloodThreshold {
+						nextPause := floodCooldownBase
+						if consecutiveFloods >= 1 {
+							nextPause = floodCooldownMax
+						}
+						m.harvester.EnqueueLog(LogItem{
+							ResourceID:   entry.resourceID,
+							ContainerID:  entry.containerID,
+							DeploymentID: entry.deploymentID,
+							ResourceType: entry.resourceType,
+							Stream:       StreamSystem,
+							Severity:     SeverityWarn,
+							Message:      fmt.Sprintf("[PrimeCloud] Sustained log flood detected (suppressed %d lines) — pausing container log stream for %s to protect node performance.", totalSuppressed, nextPause),
+							Timestamp:    &noticeTS,
+						})
+						floodTripped = true
+						cancelSession()
+						break
+					}
 					m.harvester.EnqueueLog(LogItem{
 						ResourceID:   entry.resourceID,
 						ContainerID:  entry.containerID,
@@ -342,7 +418,7 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 						ResourceType: entry.resourceType,
 						Stream:       StreamSystem,
 						Severity:     SeverityWarn,
-						Message:      fmt.Sprintf("[PrimeCloud] Container log rate limit exceeded (%.0f lines/s) — suppressed %d noisy log lines.", DefaultContainerMaxLinesPerSec, suppressedCount),
+						Message:      fmt.Sprintf("[PrimeCloud] Container log rate limit exceeded (%.0f lines/s) — suppressed %d noisy log lines.", DefaultContainerMaxLinesPerSec, totalSuppressed),
 						Timestamp:    &noticeTS,
 					})
 				}
@@ -376,7 +452,7 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 		_ = StreamDemuxDockerLogs(reader, StreamStdout, func(item LogItem) {
 			select {
 			case lineCh <- item:
-			case <-ctx.Done():
+			case <-sessionCtx.Done():
 			}
 		})
 	}()
@@ -416,20 +492,32 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 					flushTimer.Stop()
 				}
 				flushPending()
-				return
+				return floodTripped
 			}
 			pending = append(pending, item)
 			// Flush immediately if we accumulated a large batch of lines, or wait briefly for traceback continuations
 			if len(pending) >= 64 {
 				flushPending()
+				if floodTripped {
+					if flushTimer != nil {
+						flushTimer.Stop()
+					}
+					return true
+				}
 			} else {
 				resetTimer()
 			}
 		case <-flushC:
 			flushPending()
-		case <-ctx.Done():
+			if floodTripped {
+				return true
+			}
+		case <-sessionCtx.Done():
 			if flushTimer != nil {
 				flushTimer.Stop()
+			}
+			if floodTripped {
+				return true
 			}
 			// Drain any already-buffered lines without blocking
 			for {
@@ -437,12 +525,12 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 				case item, ok := <-lineCh:
 					if !ok {
 						flushPending()
-						return
+						return false
 					}
 					pending = append(pending, item)
 				default:
 					flushPending()
-					return
+					return false
 				}
 			}
 		}
