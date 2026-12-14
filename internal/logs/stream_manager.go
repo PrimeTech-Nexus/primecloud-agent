@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -21,7 +22,58 @@ const (
 	DefaultStreamReconcileInterval = 5 * time.Second
 	// defaultMultilineFlushDelay flushes accumulated multiline tracebacks if no continuation frame arrives.
 	defaultMultilineFlushDelay = 150 * time.Millisecond
+	// DefaultContainerMaxLinesPerSec caps sustained per-container log rate so a single runaway container
+	// (e.g. tight crash/reconnect exception loop) cannot saturate PostgreSQL or starve other tenants.
+	DefaultContainerMaxLinesPerSec = 25.0
+	// DefaultContainerBurstLines allows normal startup bursts and full stack traces without throttling.
+	DefaultContainerBurstLines = 250.0
+	// rateLimitNoticeInterval controls how often a suppressed-lines summary warning is emitted per container.
+	rateLimitNoticeInterval = 10 * time.Second
 )
+
+// containerRateLimiter implements a simple per-container token bucket.
+type containerRateLimiter struct {
+	rate           float64
+	burst          float64
+	tokens         float64
+	lastRefill     time.Time
+	suppressed     int
+	lastNoticeTime time.Time
+}
+
+func newContainerRateLimiter(rate, burst float64) *containerRateLimiter {
+	now := time.Now()
+	return &containerRateLimiter{
+		rate:       rate,
+		burst:      burst,
+		tokens:     burst,
+		lastRefill: now,
+	}
+}
+
+// Allow consumes one token if available. Returns (allowed, emitNotice, suppressedCount).
+func (rl *containerRateLimiter) Allow(now time.Time) (bool, bool, int) {
+	elapsed := now.Sub(rl.lastRefill).Seconds()
+	if elapsed > 0 {
+		rl.tokens += elapsed * rl.rate
+		if rl.tokens > rl.burst {
+			rl.tokens = rl.burst
+		}
+		rl.lastRefill = now
+	}
+	if rl.tokens >= 1.0 {
+		rl.tokens -= 1.0
+		return true, false, 0
+	}
+	rl.suppressed++
+	if rl.lastNoticeTime.IsZero() || now.Sub(rl.lastNoticeTime) >= rateLimitNoticeInterval {
+		count := rl.suppressed
+		rl.suppressed = 0
+		rl.lastNoticeTime = now
+		return false, true, count
+	}
+	return false, false, 0
+}
 
 // ContainerLogsFollower is an optional interface implemented by ContainerRuntime implementations
 // that support live Docker ContainerLogs(Follow: true, Timestamps: true, Since: cursor).
@@ -258,12 +310,14 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 	if pendingMax.After(newMaxSeen) {
 		newMaxSeen = pendingMax
 	}
+	limiter := newContainerRateLimiter(DefaultContainerMaxLinesPerSec, DefaultContainerBurstLines)
 
 	emitItems := func(items []LogItem) {
 		if len(items) == 0 {
 			return
 		}
 		aggregated := AggregateMultilineItems(items)
+		now := time.Now()
 		watermarkMu.Lock()
 		for _, item := range aggregated {
 			if item.Timestamp != nil {
@@ -276,6 +330,23 @@ func (m *ContainerStreamManager) runContainerStream(ctx context.Context, followe
 				if item.Timestamp.After(newMaxSeen) {
 					newMaxSeen = *item.Timestamp
 				}
+			}
+			allowed, emitNotice, suppressedCount := limiter.Allow(now)
+			if !allowed {
+				if emitNotice {
+					noticeTS := now.UTC()
+					m.harvester.EnqueueLog(LogItem{
+						ResourceID:   entry.resourceID,
+						ContainerID:  entry.containerID,
+						DeploymentID: entry.deploymentID,
+						ResourceType: entry.resourceType,
+						Stream:       StreamSystem,
+						Severity:     SeverityWarn,
+						Message:      fmt.Sprintf("[PrimeCloud] Container log rate limit exceeded (%.0f lines/s) — suppressed %d noisy log lines.", DefaultContainerMaxLinesPerSec, suppressedCount),
+						Timestamp:    &noticeTS,
+					})
+				}
+				continue
 			}
 			item.ResourceID = entry.resourceID
 			item.ContainerID = entry.containerID
