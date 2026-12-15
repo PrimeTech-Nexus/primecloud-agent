@@ -25,6 +25,7 @@ type VolumeMount struct {
 
 // DeployPayload defines the JSON payload schema for deploy_application operations.
 type DeployPayload struct {
+	DeploymentID     string                  `json:"deployment_id"`
 	Image            string                  `json:"image"`
 	ImageReference   string                  `json:"image_reference"`
 	ImageDigest      string                  `json:"image_digest"`
@@ -416,6 +417,11 @@ func (d *Deployer) Deploy(
 		}
 	}
 
+	depLabel := strings.TrimSpace(payload.DeploymentID)
+	if depLabel == "" {
+		depLabel = instanceID
+	}
+
 	cfg := &runtime.ContainerConfig{
 		Name:           containerName,
 		Image:          imageToRun,
@@ -425,7 +431,7 @@ func (d *Deployer) Deploy(
 		Labels: map[string]string{
 			"primecloud.resource_id":   appID,
 			"primecloud.resource_type": "application",
-			"primecloud.deployment_id": instanceID,
+			"primecloud.deployment_id": depLabel,
 		},
 		Ports:          portsMap,
 		Binds:          binds,
