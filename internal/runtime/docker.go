@@ -241,7 +241,7 @@ func isTransientPullError(err error) bool {
 		"unexpected eof", "eof", "temporary failure", "tls handshake",
 		"500", "502", "503", "504", "bad gateway", "service unavailable",
 		"gateway timeout", "internal server error", "i/o timeout",
-		"context canceled", "code = canceled",
+		"context canceled", "code = canceled", "failed to copy",
 	}
 	for _, pat := range transientPatterns {
 		if strings.Contains(lower, pat) {
@@ -259,7 +259,8 @@ func (d *DockerRuntime) PullImage(ctx context.Context, imageRef string) error {
 
 // PullImageWithAuth pulls an image using base64-encoded registry authentication, parses
 // Docker's JSON response stream for embedded errors, retries transient GHCR network/5xx
-// failures once after 2 seconds, and verifies local image presence via ImageInspectWithRaw.
+// failures up to 3 times with exponential backoff (2s, 5s, 10s), and verifies local image
+// presence via ImageInspectWithRaw.
 func (d *DockerRuntime) PullImageWithAuth(ctx context.Context, imageRef string, authBase64 string) error {
 	pullOpts := image.PullOptions{}
 	if authBase64 != "" {
@@ -278,12 +279,16 @@ func (d *DockerRuntime) PullImageWithAuth(ctx context.Context, imageRef string, 
 		return nil
 	}
 
+	retryBackoffs := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
 	err := attemptPull()
-	if err != nil && isTransientPullError(err) && ctx.Err() == nil {
+	for _, delay := range retryBackoffs {
+		if err == nil || !isTransientPullError(err) || ctx.Err() != nil {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("IMAGE_PULL_FAILED: context cancelled before retry for %s: %w", imageRef, ctx.Err())
-		case <-time.After(2 * time.Second):
+		case <-time.After(delay):
 		}
 		err = attemptPull()
 	}
